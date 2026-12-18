@@ -8,8 +8,8 @@
  * With AsyncPipelines = on, the description is copied and created on worker threads. Meanwhile the game's pipeline object
  * exists without a D3D12 pipeline (+0x20 = 0), a case the game already handles when it applies its state (0x1405C6830):
  * it leaves the context without a pipeline (+0xB0 = 0). It would still draw, so the draws of the context are skipped
- * until the pipeline is ready. Only pipelines with depth test are left for later: the rest are full-screen passes and
- * menus, whose absence would show as a black frame.
+ * until the pipeline is ready. Left for later: pipelines with depth test (objects) and those that blend over the picture
+ * (effects, texts). The rest are opaque full-screen passes, whose absence would show as a black frame.
  *
  * Nothing in .text changes: only slots of two virtual tables, found by their RTTI names and checked.
  */
@@ -186,8 +186,8 @@ static DWORD WINAPI Worker(void *arg)
             InterlockedExchangePointer((void *volatile *)(j->obj + 0x20), pso);
         InterlockedDecrement(&g_pending);
         if (g_log_pipelines || FAILED(hr))
-            Log("%10.1f background %7.2f ms, ready after %7.2f ms%s", t, Ms() - t, Ms() - j->queued,
-                FAILED(hr) ? " FAILED" : "");
+            Log("%10.1f background %7.2f ms, ready after %7.2f ms, depth %d%s", t, Ms() - t, Ms() - j->queued,
+                (int)j->desc.DepthStencilState.DepthEnable, FAILED(hr) ? " FAILED" : "");
 
         AcquireSRWLockExclusive(&g_lock);
         if (g_ndone < (int)(sizeof g_done / sizeof *g_done))
@@ -216,6 +216,14 @@ static void ReleaseDone(void)
     } while (n == 64);
 }
 
+static int Blends(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d)
+{
+    for (UINT i = 0; i < d->NumRenderTargets && i < 8; i++)
+        if (d->BlendState.RenderTarget[i].BlendEnable)
+            return 1;
+    return 0;
+}
+
 static unsigned char HookCreate(char *obj)
 {
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d = FIELD(obj, 0x30, D3D12_GRAPHICS_PIPELINE_STATE_DESC *);
@@ -226,7 +234,7 @@ static unsigned char HookCreate(char *obj)
 
     if (g_async) {
         ReleaseDone();
-        if (d && d->DepthStencilState.DepthEnable && d->pRootSignature && !d->StreamOutput.NumEntries &&
+        if (d && (d->DepthStencilState.DepthEnable || Blends(d)) && d->pRootSignature && !d->StreamOutput.NumEntries &&
             !d->StreamOutput.NumStrides && !d->CachedPSO.CachedBlobSizeInBytes && !d->GS.BytecodeLength &&
             !d->HS.BytecodeLength && !d->DS.BytecodeLength)
             j = MakeJob(obj, d);
@@ -234,8 +242,11 @@ static unsigned char HookCreate(char *obj)
     if (!j) {
         unsigned char r = g_create(obj);
         if (g_log_pipelines)
-            Log("%10.1f in frame   %7.2f ms, depth %d, thread %lu%s", t, Ms() - t,
-                d ? (int)d->DepthStencilState.DepthEnable : -1, GetCurrentThreadId(), r ? "" : " FAILED");
+            Log("%10.1f in frame   %7.2f ms, depth %d, blend %d, inputs %u, targets %u, format %d, VS %u, PS %u, thread %lu%s",
+                t, Ms() - t, d ? (int)d->DepthStencilState.DepthEnable : -1, d ? Blends(d) : -1,
+                d ? d->InputLayout.NumElements : 0, d ? d->NumRenderTargets : 0, d ? (int)d->RTVFormats[0] : 0,
+                d ? (unsigned)d->VS.BytecodeLength : 0, d ? (unsigned)d->PS.BytecodeLength : 0, GetCurrentThreadId(),
+                r ? "" : " FAILED");
         return r;
     }
 
@@ -244,11 +255,16 @@ static unsigned char HookCreate(char *obj)
     j->refs = 2;
     j->queued = t;
     AcquireSRWLockExclusive(&g_lock);
-    if (g_tail)
-        g_tail->next = j;
-    else
+    if (g_head && !d->DepthStencilState.DepthEnable) {     /* few and cheap, texts among them: first */
+        j->next = g_head;
         g_head = j;
-    g_tail = j;
+    } else {
+        if (g_tail)
+            g_tail->next = j;
+        else
+            g_head = j;
+        g_tail = j;
+    }
     WakeConditionVariable(&g_work);
     /* a pipeline that the driver already has is ready at once: give it a moment, without adding up */
     if (t - window > 8.0) {
