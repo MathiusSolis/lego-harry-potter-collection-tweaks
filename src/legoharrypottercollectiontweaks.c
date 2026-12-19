@@ -41,7 +41,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define VERSION "0.0.1-dev"
+#define VERSION "0.1"
 #define NAME "LegoHarryPotterCollectionTweaks"
 #define FIELD(p, off, type) (*(type volatile *)((char *)(p) + (off)))
 
