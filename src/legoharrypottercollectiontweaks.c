@@ -20,12 +20,19 @@
  * The full-screen passes are in the exe, loaded at start-up, and share one recipe (no depth, no blending, the same
  * layout); only the formats of the picture change, so they are prepared with the ones the game uses.
  *
+ * Upload memory stutter. For every texture it streams, the game creates an upload buffer, uses it once and releases it:
+ * thousands of them, of a few sizes. The big ones (2 MB and more) get memory of their own from the driver, which takes
+ * and frees it holding a lock that recording commands also needs: the frame waits 10 to 20 ms. With
+ * ReuseUploadMemory = on they are kept and handed out again. A buffer is free when only the mod holds it: the game
+ * releases it when the GPU has finished with it.
+ *
  * Nothing in .text changes: only slots of two virtual tables, found by their RTTI names and checked.
  */
 #define COBJMACROS
 #define WIDL_C_INLINE_WRAPPERS                   /* for the calls that return a structure (GetDesc) */
 #include <initguid.h>
 #include <windows.h>
+#include <psapi.h>
 #include <d3d12.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -43,7 +50,8 @@ static size_t g_size;
 static FILE *g_log;
 static int g_sample;
 static CRITICAL_SECTION g_log_cs;
-static int g_async, g_log_pipelines, g_wait_ms, g_prepare;
+static int g_async, g_log_pipelines, g_wait_ms, g_prepare, g_reuse;
+static volatile LONG g_upload_new, g_upload_reused;
 static LARGE_INTEGER g_freq, g_start;
 static volatile LONG g_skipped, g_pending, g_late;
 
@@ -74,6 +82,12 @@ static volatile LONG g_copies, g_copy_us;
 static volatile LONG g_prepared, g_created;
 static int PairCount(void), StateCount(void);
 
+static unsigned MemoryMb(void)
+{
+    PROCESS_MEMORY_COUNTERS c = {.cb = sizeof c};
+    return K32GetProcessMemoryInfo(GetCurrentProcess(), &c, sizeof c) ? (unsigned)(c.WorkingSetSize >> 20) : 0;
+}
+
 static DWORD WINAPI LogThread(void *arg)
 {
     LONG last = 0, frames = 0;
@@ -87,8 +101,9 @@ static DWORD WINAPI LogThread(void *arg)
         last = s;
         if (g_log_pipelines && Ms() - t0 >= 5000.0) {
             LONG f = g_frames;
-            Log("%10.1f fps %.1f, late pipelines %ld, prepared %ld of %d pairs, states %d", Ms(),
-                (f - frames) * 1000.0 / (Ms() - t0), g_late, g_prepared, PairCount(), StateCount());
+            Log("%10.1f fps %.1f, late pipelines %ld, prepared %ld of %d pairs, states %d, upload buffers new %ld reused %ld, memory %u MB", Ms(),
+                (f - frames) * 1000.0 / (Ms() - t0), g_late, g_prepared, PairCount(), StateCount(),
+                g_upload_new, g_upload_reused, MemoryMb());
             frames = f;
             if (g_sample)
                 Log("%10.1f copies %ld, %.1f ms in all", Ms(), g_copies, g_copy_us / 1000.0);
@@ -550,6 +565,75 @@ static void ReleaseDone(void)
     } while (n == 64);
 }
 
+/* ---- upload buffers: kept and handed out again ---- */
+
+typedef HRESULT (STDMETHODCALLTYPE *CommittedFn)(void *, const D3D12_HEAP_PROPERTIES *, D3D12_HEAP_FLAGS,
+    const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
+
+#define UPLOAD_MIN   (1024 * 1024)                /* smaller ones share memory blocks and cost nothing */
+#define UPLOAD_TOTAL (192ull * 1024 * 1024)
+
+typedef struct { ID3D12Resource *res; uint64_t size, align; D3D12_RESOURCE_FLAGS rflags; D3D12_HEAP_FLAGS hflags; } Upload;
+
+static CommittedFn g_create_committed;
+static SRWLOCK g_upload_lock = SRWLOCK_INIT;
+static Upload g_uploads[128];
+static int g_nuploads;
+static uint64_t g_upload_bytes;
+
+static HRESULT STDMETHODCALLTYPE HookCreateCommitted(void *d, const D3D12_HEAP_PROPERTIES *h, D3D12_HEAP_FLAGS f,
+    const D3D12_RESOURCE_DESC *r, D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE *c, REFIID iid, void **out)
+{
+    HRESULT hr;
+    int ours = out && h && r && h->Type == D3D12_HEAP_TYPE_UPLOAD && r->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+               r->Width >= UPLOAD_MIN && st == D3D12_RESOURCE_STATE_GENERIC_READ && d == (void *)g_device &&
+               IsEqualGUID(iid, &IID_ID3D12Resource);
+
+    if (ours) {
+        AcquireSRWLockExclusive(&g_upload_lock);
+        for (int i = 0; i < g_nuploads; i++) {
+            Upload *u = &g_uploads[i];
+            if (u->size != r->Width || u->align != r->Alignment || u->rflags != r->Flags || u->hflags != f)
+                continue;
+            if (ID3D12Resource_AddRef(u->res) == 2) {  /* the mod's reference and this new one: nobody else has it */
+                *out = u->res;
+                ReleaseSRWLockExclusive(&g_upload_lock);
+                InterlockedIncrement(&g_upload_reused);
+                return S_OK;
+            }
+            ID3D12Resource_Release(u->res);
+        }
+        ReleaseSRWLockExclusive(&g_upload_lock);
+    }
+    hr = g_create_committed(d, h, f, r, st, c, iid, out);
+    if (ours && SUCCEEDED(hr) && *out) {
+        InterlockedIncrement(&g_upload_new);
+        AcquireSRWLockExclusive(&g_upload_lock);
+        if (g_nuploads < (int)(sizeof g_uploads / sizeof *g_uploads) && g_upload_bytes + r->Width <= UPLOAD_TOTAL) {
+            Upload *u = &g_uploads[g_nuploads++];
+            u->res = *out;
+            u->size = r->Width;
+            u->align = r->Alignment;
+            u->rflags = r->Flags;
+            u->hflags = f;
+            g_upload_bytes += r->Width;
+            ID3D12Resource_AddRef(u->res);
+        }
+        ReleaseSRWLockExclusive(&g_upload_lock);
+    }
+    return hr;
+}
+
+static void ReuseUploads(void)
+{
+    void **v = *(void ***)g_device;
+    g_create_committed = (CommittedFn)v[27];      /* ID3D12Device::CreateCommittedResource */
+    if (SetSlot(&v[27], (void *)HookCreateCommitted))
+        Log("Upload memory: reused");
+    else
+        Log("Upload memory: NOT reused (VirtualProtect failed)");
+}
+
 static int Blends(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d)
 {
     for (UINT i = 0; i < d->NumRenderTargets && i < 8; i++)
@@ -646,7 +730,8 @@ static unsigned char HookCreate(char *obj)
         if (!g_device)
             ID3D12RootSignature_GetDevice(d->pRootSignature, &IID_ID3D12Device, (void **)&g_device);
         ReleaseSRWLockExclusive(&g_lock);
-        InterlockedExchange(&g_created, 1);
+        if (!InterlockedExchange(&g_created, 1) && g_reuse && g_device)
+            ReuseUploads();
         WakeAllConditionVariable(&g_work);
     }
     if (g_async) {
@@ -750,6 +835,77 @@ static void STDMETHODCALLTYPE HookCopyResource(void *l, ID3D12Resource *dst, ID3
     CopyDone(t, "all", dst, 0, src, 0, NULL, __builtin_return_address(0));
 }
 
+/* ... and the video memory the game asks for and gives back: the driver does it holding a lock the drawing needs */
+typedef HRESULT (STDMETHODCALLTYPE *HeapFn)(void *, const D3D12_HEAP_DESC *, REFIID, void **);
+typedef ULONG (STDMETHODCALLTYPE *ReleaseFn)(void *);
+static CommittedFn g_committed;
+static HeapFn g_heap;
+static ReleaseFn g_release_res, g_release_heap;
+
+static ULONG STDMETHODCALLTYPE HookReleaseRes(void *o)
+{
+    double t = Ms(), ms;
+    ULONG n = g_release_res(o);
+    ms = Ms() - t;
+    if (!n && ms > 0.3)
+        Log("%10.1f memory free resource %p %7.2f ms, thread %lu", t, o, ms, GetCurrentThreadId());
+    return n;
+}
+
+static ULONG STDMETHODCALLTYPE HookReleaseHeap(void *o)
+{
+    double t = Ms();
+    ULONG n = g_release_heap(o);
+    if (!n)
+        Log("%10.1f memory free heap %p %7.2f ms, thread %lu", t, o, Ms() - t, GetCurrentThreadId());
+    return n;
+}
+
+static HRESULT STDMETHODCALLTYPE HookCommitted(void *d, const D3D12_HEAP_PROPERTIES *h, D3D12_HEAP_FLAGS f,
+    const D3D12_RESOURCE_DESC *r, D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE *c, REFIID iid, void **out)
+{
+    double t = Ms(), ms;
+    HRESULT hr = g_committed(d, h, f, r, st, c, iid, out);
+    ms = Ms() - t;
+    Log("%10.1f memory new resource %p %7.2f ms, heap type %d flags %x, dim %d %llux%ux%u mips %u format %d flags %x, "
+        "thread %lu, caller exe+%llX", t, out ? *out : NULL, ms, (int)h->Type, (unsigned)f, (int)r->Dimension,
+        (unsigned long long)r->Width, r->Height, r->DepthOrArraySize, r->MipLevels, (int)r->Format, (unsigned)r->Flags,
+        GetCurrentThreadId(), (unsigned long long)((char *)__builtin_return_address(0) - (char *)g_base));
+    if (SUCCEEDED(hr) && out && *out && !g_release_res) {
+        void **v = *(void ***)*out;
+        g_release_res = (ReleaseFn)v[2];
+        SetSlot(&v[2], (void *)HookReleaseRes);
+    }
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE HookHeap(void *d, const D3D12_HEAP_DESC *h, REFIID iid, void **out)
+{
+    double t = Ms(), ms;
+    HRESULT hr = g_heap(d, h, iid, out);
+    ms = Ms() - t;
+    Log("%10.1f memory new heap %p %7.2f ms, %.1f MB, heap type %d flags %x align %llu, thread %lu, caller exe+%llX", t,
+        out ? *out : NULL, ms, h->SizeInBytes / 1048576.0, (int)h->Properties.Type, (unsigned)h->Flags,
+        (unsigned long long)h->Alignment, GetCurrentThreadId(),
+        (unsigned long long)((char *)__builtin_return_address(0) - (char *)g_base));
+    if (SUCCEEDED(hr) && out && *out && !g_release_heap) {
+        void **v = *(void ***)*out;
+        g_release_heap = (ReleaseFn)v[2];
+        SetSlot(&v[2], (void *)HookReleaseHeap);
+    }
+    return hr;
+}
+
+static void WatchMemory(void)
+{
+    void **v = *(void ***)g_device;
+    g_committed = (CommittedFn)v[27];
+    g_heap = (HeapFn)v[28];
+    SetSlot(&v[27], (void *)HookCommitted);
+    SetSlot(&v[28], (void *)HookHeap);
+    Log("video memory: watched");
+}
+
 static void WatchCopies(void *ctx)
 {
     void **v, *l = FIELD(ctx, 0xc8, void *);
@@ -767,6 +923,8 @@ static void HookApply(void *ctx, int mode)
 {
     if (g_sample && !g_copy_region)
         WatchCopies(ctx);
+    if (g_sample && !g_committed && g_device)
+        WatchMemory();
     g_apply(ctx, mode);
     TlsSetValue(g_tls, (void *)(uintptr_t)(FIELD(ctx, 0xb0, void *) == NULL));
 }
@@ -1044,6 +1202,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
     snprintf(logp, sizeof logp, "%s\\" NAME ".log", path);
     g_log = fopen(logp, "w");
     g_async = IniOn(ini, NAME, "AsyncPipelines", "on");
+    g_reuse = IniOn(ini, NAME, "ReuseUploadMemory", "on");
     g_prepare = g_async && IniOn(ini, NAME, "PreparePipelines", "on");
     g_wait_ms = (int)GetPrivateProfileIntA(NAME, "WaitMs", 1, ini);
     g_log_pipelines = IniOn(ini, "Debug", "LogPipelines", "off");
