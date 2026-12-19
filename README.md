@@ -67,6 +67,8 @@ using it. If you see hitches that always repeat in the same place, try without i
 ## Coming later
 
 - **Years 5-7.**
+- A fix for wide screens (16:9 up to 32:9): fitting the picture, the HUD and details such as the studs, which shrink when
+  you collect them.
 - Aiming with the keyboard, without needing a mouse.
 - A **camera field-of-view (FOV)** setting. On very wide screens the game can feel zoomed in; the FOV setting
   pulls the camera back a little so you see more around you.

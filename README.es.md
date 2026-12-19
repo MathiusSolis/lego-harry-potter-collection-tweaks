@@ -67,6 +67,8 @@ varias veces por segundo y el dibujo tiene que esperar. En el equipo de prueba, 
 ## Próximamente
 
 - **Years 5-7.**
+- Corrección para pantallas panorámicas (de 16:9 a 32:9): ajustar la imagen, el HUD y detalles como los studs, que se
+  encogen al recogerlos.
 - Apuntar con el teclado, sin necesitar un mouse.
 - Un ajuste del **campo de visión (FOV)** de la cámara. En pantallas muy panorámicas el juego puede sentirse como
   con zoom; el ajuste de FOV aleja un poco la cámara para que veas más a tu alrededor.
