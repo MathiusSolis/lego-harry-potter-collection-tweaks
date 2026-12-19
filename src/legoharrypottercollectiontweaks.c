@@ -23,6 +23,7 @@
  * Nothing in .text changes: only slots of two virtual tables, found by their RTTI names and checked.
  */
 #define COBJMACROS
+#define WIDL_C_INLINE_WRAPPERS                   /* for the calls that return a structure (GetDesc) */
 #include <initguid.h>
 #include <windows.h>
 #include <d3d12.h>
@@ -40,6 +41,7 @@
 static unsigned char *g_base;                     /* the exe in memory */
 static size_t g_size;
 static FILE *g_log;
+static int g_sample;
 static CRITICAL_SECTION g_log_cs;
 static int g_async, g_log_pipelines, g_wait_ms, g_prepare;
 static LARGE_INTEGER g_freq, g_start;
@@ -67,6 +69,7 @@ static void Log(const char *fmt, ...)
 }
 
 static volatile LONG g_frames;
+static volatile LONG g_copies, g_copy_us;
 
 static volatile LONG g_prepared, g_created;
 static int PairCount(void), StateCount(void);
@@ -87,6 +90,8 @@ static DWORD WINAPI LogThread(void *arg)
             Log("%10.1f fps %.1f, late pipelines %ld, prepared %ld of %d pairs, states %d", Ms(),
                 (f - frames) * 1000.0 / (Ms() - t0), g_late, g_prepared, PairCount(), StateCount());
             frames = f;
+            if (g_sample)
+                Log("%10.1f copies %ld, %.1f ms in all", Ms(), g_copies, g_copy_us / 1000.0);
             t0 = Ms();
         }
         EnterCriticalSection(&g_log_cs);
@@ -118,6 +123,7 @@ static int g_ndone;
 
 typedef unsigned char (*CreateFn)(void *obj);
 typedef void (*ApplyFn)(void *ctx, int mode);
+static int SetSlot(void **slot, void *fn);
 typedef uint64_t (*DrawFn)(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 static CreateFn g_create;
 static ApplyFn g_apply;
@@ -693,8 +699,74 @@ static unsigned char HookCreate(char *obj)
     return 1;
 }
 
+/* [Debug] SampleSlowFrames: also which image copies are slow to record, and what they copy */
+typedef void (STDMETHODCALLTYPE *CopyRegionFn)(void *, const D3D12_TEXTURE_COPY_LOCATION *, UINT, UINT, UINT,
+                                               const D3D12_TEXTURE_COPY_LOCATION *, const D3D12_BOX *);
+typedef void (STDMETHODCALLTYPE *CopyResourceFn)(void *, ID3D12Resource *, ID3D12Resource *);
+static CopyRegionFn g_copy_region;
+static CopyResourceFn g_copy_resource;
+
+static int Describe(char *out, size_t n, ID3D12Resource *r)
+{
+    D3D12_RESOURCE_DESC d = ID3D12Resource_GetDesc(r);
+    D3D12_HEAP_PROPERTIES h = {0};
+    D3D12_HEAP_FLAGS f = 0;
+    ID3D12Resource_GetHeapProperties(r, &h, &f);
+    return snprintf(out, n, "%p dim %d %llux%ux%u mips %u format %d samples %u flags %x layout %d heap %d", (void *)r,
+                    (int)d.Dimension, (unsigned long long)d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, (int)d.Format,
+                    d.SampleDesc.Count, (unsigned)d.Flags, (int)d.Layout, (int)h.Type);
+}
+
+static void CopyDone(double t, const char *kind, ID3D12Resource *dst, UINT di, ID3D12Resource *src, UINT si,
+                     const D3D12_BOX *box, void *caller)
+{
+    double ms = Ms() - t;
+    char a[160], b[160], c[80] = "";
+    InterlockedIncrement(&g_copies);
+    InterlockedExchangeAdd(&g_copy_us, (LONG)(ms * 1000.0));
+    if (ms < 2.0)
+        return;
+    Describe(a, sizeof a, dst);
+    Describe(b, sizeof b, src);
+    if (box)
+        snprintf(c, sizeof c, " box %u,%u,%u-%u,%u,%u", box->left, box->top, box->front, box->right, box->bottom, box->back);
+    Log("%10.1f copy %s %7.2f ms to [%s] #%u from [%s] #%u%s, caller exe+%llX", t, kind, ms, a, di, b, si, c,
+        (unsigned long long)((char *)caller - (char *)g_base));
+}
+
+static void STDMETHODCALLTYPE HookCopyRegion(void *l, const D3D12_TEXTURE_COPY_LOCATION *dst, UINT x, UINT y, UINT z,
+                                             const D3D12_TEXTURE_COPY_LOCATION *src, const D3D12_BOX *box)
+{
+    double t = Ms();
+    g_copy_region(l, dst, x, y, z, src, box);
+    CopyDone(t, "region", dst->pResource, dst->SubresourceIndex, src->pResource, src->SubresourceIndex, box,
+             __builtin_return_address(0));
+}
+
+static void STDMETHODCALLTYPE HookCopyResource(void *l, ID3D12Resource *dst, ID3D12Resource *src)
+{
+    double t = Ms();
+    g_copy_resource(l, dst, src);
+    CopyDone(t, "all", dst, 0, src, 0, NULL, __builtin_return_address(0));
+}
+
+static void WatchCopies(void *ctx)
+{
+    void **v, *l = FIELD(ctx, 0xc8, void *);
+    if (!l || g_copy_region)
+        return;
+    v = *(void ***)l;
+    g_copy_resource = (CopyResourceFn)v[17];
+    g_copy_region = (CopyRegionFn)v[16];
+    SetSlot(&v[16], (void *)HookCopyRegion);
+    SetSlot(&v[17], (void *)HookCopyResource);
+    Log("image copies: watched");
+}
+
 static void HookApply(void *ctx, int mode)
 {
+    if (g_sample && !g_copy_region)
+        WatchCopies(ctx);
     g_apply(ctx, mode);
     TlsSetValue(g_tls, (void *)(uintptr_t)(FIELD(ctx, 0xb0, void *) == NULL));
 }
@@ -718,12 +790,11 @@ typedef uint64_t (*EndFn)(void *, uint64_t, uint64_t, uint64_t);
 static EndFn g_end;
 static volatile LONG64 g_frame_start;             /* QueryPerformanceCounter at the last end of frame */
 static volatile DWORD g_game_thread;
-static int g_sample;
 
 /* [Debug] SampleSlowFrames: while a frame takes longer than 10 ms, look every 1-2 ms at what its thread is doing */
 static DWORD WINAPI SampleThread(void *arg)
 {
-    static DWORD64 stack[8][768];
+    static DWORD64 stack[8][4096];
     static DWORD64 rip[8];
     static SIZE_T got[8];
     HANDLE h = NULL;
@@ -755,7 +826,13 @@ static DWORD WINAPI SampleThread(void *arg)
                 got[n] = 0;
                 if (GetThreadContext(h, &c)) {
                     rip[n] = c.Rip;
-                    ReadProcessMemory(GetCurrentProcess(), (void *)c.Rsp, stack[n], sizeof stack[n], &got[n]);
+                    MEMORY_BASIC_INFORMATION mi;
+                    if (VirtualQuery((void *)c.Rsp, &mi, sizeof mi)) {
+                        SIZE_T len = (char *)mi.BaseAddress + mi.RegionSize - (char *)c.Rsp;
+                        len = len < sizeof stack[n] ? len : sizeof stack[n];
+                        memcpy(stack[n], (void *)c.Rsp, len & ~(SIZE_T)7);
+                        got[n] = len & ~(SIZE_T)7;
+                    }
                 }
                 ResumeThread(h);
                 n += got[n] != 0;
