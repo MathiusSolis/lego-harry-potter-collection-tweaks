@@ -208,6 +208,18 @@ Any x86_64 MinGW-w64 toolchain (`x86_64-w64-mingw32-gcc`) works on other systems
 
 The full story is in [docs/RESEARCH.md](docs/RESEARCH.md).
 
+## Bugs and contributing
+
+If you find a bug, something that does not work well or a new problem in the game, for example at high frame rates, open
+an [issue](https://github.com/MathiusSolis/lego-harry-potter-collection-tweaks/issues) in this repository. It helps a lot to say:
+- in which level it happens, and when;
+- your frame rate, and whether you play on Windows or Linux;
+- whether it also happens without the mod;
+- the mod's log file (`LegoHarryPotterCollectionTweaks.log`).
+
+If you want to fix it yourself, pull requests are welcome. The idea is to gather the improvements here, so that they
+are useful to everyone.
+
 ## Related
 
 The same kind of fixes for other LEGO games:
