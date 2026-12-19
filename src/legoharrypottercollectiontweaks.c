@@ -26,9 +26,13 @@
  * ReuseUploadMemory = on they are kept and handed out again. A buffer is free when only the mod holds it: the game
  * releases it when the GPU has finished with it.
  *
- * Nothing in .text changes: only slots of two virtual tables, found by their RTTI names and checked.
+ * Frame rate (Years 1-4). At start-up the game reads the constant 1/60 (harry1.exe 0x1404FE883) and stores it as the
+ * shortest time a frame may last. With FrameRate the instruction reads another value, kept in memory near the exe.
+ *
+ * Nothing else in .text changes: only slots of two virtual tables, found by their RTTI names and checked.
  */
 #define COBJMACROS
+#define _WIN32_WINNT 0x0601                      /* QueryDisplayConfig */
 #define WIDL_C_INLINE_WRAPPERS                   /* for the calls that return a structure (GetDesc) */
 #include <initguid.h>
 #include <windows.h>
@@ -1176,6 +1180,109 @@ static void Install(void)
     Log("Pipelines: %s", g_async ? "created in the background" : "as the original game, only measured");
 }
 
+/* ---- frame rate ---- */
+
+/* memory within reach (2 GB) of the instruction that has to read it */
+static void *AllocNear(const unsigned char *at, SIZE_T size)
+{
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    for (uintptr_t k = 1; k < 0x70000000u / si.dwAllocationGranularity; k++) {
+        uintptr_t a = ((uintptr_t)at & ~((uintptr_t)si.dwAllocationGranularity - 1)) + k * si.dwAllocationGranularity;
+        void *m = VirtualAlloc((void *)a, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (m)
+            return m;
+    }
+    return NULL;
+}
+
+/* the refresh rate of the main screen, exact when the system gives it as a fraction (119.97...) */
+static double ScreenRate(void)
+{
+    static DISPLAYCONFIG_PATH_INFO path[32];
+    static DISPLAYCONFIG_MODE_INFO mode[64];
+    UINT32 np = 32, nm = 64;
+    double exact = 0.0;
+    DEVMODEA dm;
+
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, path, &nm, mode, NULL) == ERROR_SUCCESS)
+        for (UINT32 i = 0; i < np; i++) {
+            UINT32 k = path[i].sourceInfo.modeInfoIdx;
+            DISPLAYCONFIG_RATIONAL r = path[i].targetInfo.refreshRate;
+            if (r.Denominator && k < nm && mode[k].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE &&
+                !mode[k].sourceMode.position.x && !mode[k].sourceMode.position.y)
+                exact = (double)r.Numerator / r.Denominator;
+        }
+    memset(&dm, 0, sizeof dm);
+    dm.dmSize = sizeof dm;
+    if (!EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dm))
+        dm.dmDisplayFrequency = 0;
+    Log("Screen: %.3f Hz exact, %lu Hz nominal", exact, dm.dmDisplayFrequency);
+    if (exact >= 20.0 && exact < 1000.0)
+        return exact;
+    return dm.dmDisplayFrequency >= 20 ? (double)dm.dmDisplayFrequency : 60.0;
+}
+
+/* 0: the refresh rate of the screen; more than 0: that one, decimals allowed */
+static double WantedRate(const char *ini)
+{
+    char buf[32];
+    double v;
+
+    GetPrivateProfileStringA(NAME, "FrameRate", "0", buf, sizeof buf, ini);
+    for (char *c = buf; *c; c++)
+        if (*c == ',')
+            *c = '.';
+    v = atof(buf);
+    return v > 0.0 ? (v < 10.0 ? 10.0 : v) : ScreenRate();
+}
+
+/* call [rax+28] / movss xmm1,[1/60] / mov rcx,rbx / call <store the shortest frame time> */
+static void SetFrameRate(const char *ini)
+{
+    unsigned char *lo, *hi, *found = NULL;
+    double fps = WantedRate(ini);
+    float *value;
+    int count = 0, other = 0;
+    int32_t rel;
+    DWORD old;
+
+    if (!Section(".text", &lo, &hi))
+        return;
+    for (unsigned char *p = lo; p + 20 < hi; p++) {
+        const unsigned char *c;
+        if (p[0] != 0xff || p[1] != 0x50 || p[2] != 0x28 || p[3] != 0xf3 || p[4] != 0x0f || p[5] != 0x10 || p[6] != 0x0d ||
+            p[11] != 0x48 || p[12] != 0x8b || p[13] != 0xcb || p[14] != 0xe8)
+            continue;
+        memcpy(&rel, p + 7, 4);
+        c = p + 11 + rel;
+        if (c < g_base || c + 4 > g_base + g_size) {
+            other++;                              /* it already reads from outside the exe: another mod */
+            continue;
+        }
+        if (*(const float *)c < 1.0f / 60.5f || *(const float *)c > 1.0f / 59.5f)
+            continue;
+        found = p + 7;
+        count++;
+    }
+    if (count != 1) {
+        Log(other && !count ? "Frame rate: NOT changed (another mod already does)" :
+                              "Frame rate: NOT changed (the code was not found)");
+        return;
+    }
+    value = AllocNear(g_base + g_size, 4096);
+    if (!value || !VirtualProtect(found, 4, PAGE_EXECUTE_READWRITE, &old)) {
+        Log("Frame rate: NOT changed (no memory near the exe)");
+        return;
+    }
+    *value = (float)(1.0 / fps);
+    rel = (int32_t)((unsigned char *)value - (found + 4));
+    memcpy(found, &rel, 4);
+    VirtualProtect(found, 4, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), found, 4);
+    Log("Frame rate: up to %.3f fps (found at exe+0x%llX)", fps, (unsigned long long)(found - g_base));
+}
+
 static int IniOn(const char *ini, const char *section, const char *key, const char *def)
 {
     char buf[32];
@@ -1210,6 +1317,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
     g_sample = IniOn(ini, "Debug", "SampleSlowFrames", "off");
     Log(NAME " " VERSION);
     Install();
+    SetFrameRate(ini);
     if (g_log) {
         fflush(g_log);
         CloseHandle(CreateThread(NULL, 0, LogThread, NULL, 0, NULL));
