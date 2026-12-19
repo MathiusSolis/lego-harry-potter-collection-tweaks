@@ -109,6 +109,10 @@ pace. So a limit of 110 on a 120 Hz screen is ignored with vertical sync on; 100
 `FF 50 28 F3 0F 10 0D <1/60> 48 8B CB E8`, one match; it does not exist in `harry2.exe`, which is left alone. Tested on a
 144.149 Hz screen with a limit of 144.000: 144 fps on average in both cases, vertical sync on and off.
 
+The average hides a problem: with vertical sync on, about 200 frames per minute last two refreshes (16.7 ms at 120 Hz,
+13.9 at 144), and the player sees it. With it off, on the same 119.974 Hz screen, there were none over 12 ms in the last
+3 minutes of the session. Seen with Proton, XWayland and Hyprland (no tearing allowed, no direct scanout); cause not found.
+
 ## 6. Open
 
 - Years 5-7: run and measure.

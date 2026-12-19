@@ -78,11 +78,14 @@ El juego viene limitado a 60 FPS. El mod quita ese límite en **Years 1-4**: por
 pantalla, y también puedes elegir un número (ver `FrameRate` en
 [Configuración](#configuración-legoharrypottercollectiontweaksini)).
 
-Funciona junto con la sincronización vertical del propio juego, que sigue la tasa real de la pantalla. Para que se vea
-parejo con ella activada, el límite y la pantalla tienen que coincidir: si quieres jugar a 100 FPS, pon también la
-pantalla a 100 Hz.
+La sincronización vertical del juego no cambia este límite: sigue la tasa real de la pantalla. Si la usas, el límite y
+la pantalla tienen que coincidir: para jugar a 100 FPS, pon también la pantalla a 100 Hz.
 
-Probado a 144 FPS, con y sin sincronización vertical.
+**En Linux conviene dejarla desactivada.** En el equipo de prueba (Proton, Hyprland), con ella activada el promedio se
+mantenía, pero unos 200 fotogramas por minuto duraban el doble, y eso se ve como tirones. Desactivada se ve fluido y
+sin cortes en la imagen, porque el escritorio ya sincroniza. En Windows no se ha probado.
+
+Probado a 120 y a 144 FPS.
 
 ## Consejo: tirones con MangoHud
 

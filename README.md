@@ -80,11 +80,14 @@ The game comes limited to 60 fps. The mod removes that limit in **Years 1-4**: b
 your screen, and you can also choose a number (see `FrameRate` in
 [Settings](#settings-legoharrypottercollectiontweaksini)).
 
-It works together with the game's own vertical sync, which follows the real rate of the screen. For an even picture
-with it turned on, the limit and the screen have to match: if you want to play at 100 fps, set the screen to 100 Hz
-too.
+The vertical sync of the game does not change this limit: it follows the real rate of the screen. If you use it, the
+limit and the screen have to match: to play at 100 fps, set the screen to 100 Hz too.
 
-Tested at 144 fps, with and without vertical sync.
+**On Linux it is better to leave it off.** On the test computer (Proton, Hyprland), with it on the average held, but
+about 200 frames per minute lasted twice as long, and that looks like hitches. With it off the picture is smooth and
+without tearing, because the desktop already syncs it. It has not been tested on Windows.
+
+Tested at 120 and 144 fps.
 
 ## Tip: hitches with MangoHud
 
