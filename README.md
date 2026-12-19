@@ -23,8 +23,11 @@ For the original 2011 game there is a separate mod:
 ### Hitches the first time you go through a place
 
 The first time the game draws something, the graphics card needs its shaders compiled for that exact way of drawing.
-The game asks for it right when it is about to draw, so **the picture stops until it is ready**: about 18 ms each time,
-when at 120 fps a frame lasts 8.3.
+The game asks for it right when it is about to draw, so **the picture stops until it is ready**, about 18 ms each time
+on the test computer.
+
+The higher the frame rate, the shorter each frame and the more you notice that wait. For example, at 60 fps a frame
+lasts 16.7 ms; at 120 it lasts only 8.3, and the same wait costs more than two of them.
 
 The mod does two things:
 - **It gets ahead.** The game loads the shaders of an area several seconds before using them. The mod prepares them in
@@ -44,7 +47,8 @@ The mod keeps those blocks and uses them again.
 
 ### Results
 
-Measured at 120 fps on Linux (Proton, NVIDIA RTX 4050 Laptop) in the first level of Years 1-4:
+The fixes do not depend on the frame rate: they should work just the same at any rate the game supports. These
+measurements were taken playing at 120 fps on Linux (Proton, NVIDIA RTX 4050 Laptop), in the first level of Years 1-4:
 
 | First time, with no shaders saved | Original game | With the mod |
 |---|---|---|
@@ -75,8 +79,8 @@ using it. If you see hitches that always repeat in the same place, try without i
 
 ## Store versions
 
-It has only been tested with the **Steam** version. Versions from other stores have not been tested. This is the exact
-executable:
+It has been tested with the **Steam** version, which as far as we know is the only store that has the Collection on
+PC. This is the exact executable:
 
 | | |
 |---|---|
@@ -84,12 +88,10 @@ executable:
 | Built | 30 September 2024 (PE timestamp `0x66FAA972`) |
 | SHA-256 | `8463776bb720fe5ef3040a3dcd5fd23c5e8e1d04501f9975af9d20378ddabcf1` |
 
-Even so, the mod **does not use fixed positions in the executable**: at start-up it looks for the parts of the game it
+If it comes to another store later on, in theory the mod should work just the same, as long as the game has the same
+code. The mod **does not use fixed positions in the executable**: at start-up it looks for the parts of the game it
 needs by their internal names and checks that their code is the expected one. If something does not match, it does not
-touch it and the log says so. So it should work with any other version as long as that code is the same.
-
-If it does not, the code is open: the addresses and how each one was found are in
-[docs/RESEARCH.md](docs/RESEARCH.md), so it can be adapted, by hand or with the help of an AI.
+touch it and the log says so. The same goes for any future updates of the game.
 
 ## Installation
 

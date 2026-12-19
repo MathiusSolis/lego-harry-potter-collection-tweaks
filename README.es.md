@@ -23,8 +23,11 @@ Para el juego original de 2011 hay un mod aparte:
 ### Tirones la primera vez que pasas por un lugar
 
 La primera vez que el juego dibuja algo, la tarjeta de video necesita sus shaders compilados para esa forma exacta de
-dibujarlo. El juego los pide justo cuando va a dibujar, así que **la imagen se detiene hasta que están listos**: unos
-18 ms cada vez, cuando a 120 FPS un fotograma dura 8,3.
+dibujarlo. El juego los pide justo cuando va a dibujar, así que **la imagen se detiene hasta que están listos**, unos
+18 ms cada vez en el equipo de prueba.
+
+Mientras más alta es la tasa de FPS, menos dura cada fotograma y más se nota esa espera. Por ejemplo, a 60 FPS un
+fotograma dura 16,7 ms; a 120, solo 8,3, y la misma espera hace perder más de dos.
 
 El mod hace dos cosas:
 - **Se adelanta.** El juego carga los shaders de una zona varios segundos antes de usarlos. El mod los prepara en segundo
@@ -44,7 +47,8 @@ El mod guarda esos bloques y los vuelve a usar.
 
 ### Resultados
 
-Medido a 120 FPS en Linux (Proton, NVIDIA RTX 4050 Laptop), en el primer nivel de Years 1-4:
+Las correcciones no dependen de la tasa de FPS: deberían funcionar igual a cualquiera que el juego soporte. Estas
+mediciones se hicieron jugando a 120 FPS en Linux (Proton, NVIDIA RTX 4050 Laptop), en el primer nivel de Years 1-4:
 
 | Primera vez, sin shaders guardados | Juego original | Con el mod |
 |---|---|---|
@@ -75,8 +79,8 @@ varias veces por segundo y el dibujo tiene que esperar. En el equipo de prueba, 
 
 ## Versiones de las tiendas
 
-Solo está probado con la versión de **Steam**. Las versiones de otras tiendas no se han probado. Este es el ejecutable
-exacto:
+Está probado con la versión de **Steam**, que por lo que sabemos es la única tienda donde está la Collection en PC.
+Este es el ejecutable exacto:
 
 | | |
 |---|---|
@@ -84,12 +88,10 @@ exacto:
 | Compilado | 30 de septiembre de 2024 (marca de tiempo PE `0x66FAA972`) |
 | SHA-256 | `8463776bb720fe5ef3040a3dcd5fd23c5e8e1d04501f9975af9d20378ddabcf1` |
 
-Aun así, el mod **no usa posiciones fijas del ejecutable**: al arrancar busca las partes del juego que necesita por sus
-nombres internos y comprueba que su código sea el esperado. Si algo no coincide, no lo toca y el registro lo indica. Por
-eso debería funcionar con cualquier otra versión, siempre que ese código sea el mismo.
-
-Si no es así, el código está abierto: las direcciones y cómo se encontró cada una están en
-[docs/RESEARCH.md](docs/RESEARCH.md) (en inglés), así que se puede adaptar, a mano o con ayuda de una IA.
+Si más adelante sale en otra tienda, en teoría el mod debería funcionar igual, siempre que el juego tenga el mismo
+código. El mod **no usa posiciones fijas del ejecutable**: al arrancar busca las partes del juego que necesita por sus
+nombres internos y comprueba que su código sea el esperado. Si algo no coincide, no lo toca y el registro lo indica.
+Lo mismo vale si algún día llegasen actualizaciones del juego.
 
 ## Instalación
 
