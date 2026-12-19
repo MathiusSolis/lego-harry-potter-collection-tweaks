@@ -83,6 +83,11 @@ again when only the mod holds a reference. The game releases them when the GPU i
 18 buffers were created and 1,176 requests served with them. The game used 1.8 GB of memory in all at the end of that
 session; how much of it is due to the mod has not been measured.
 
+**Everything together**, empty caches, no MangoHud, 2.7 minutes of the first level: every 5 s average between 119.7 and
+120.1 fps after the first 10 s; 8 frames over 15 ms, 2 over 20 ms, the longest 31 ms, nearly all while entering the level
+or in places visited for the first time. Real pipelines ready after 1.8 ms (median), 304 ms at most. 1,410 pipelines
+prepared, 17.6 s of work spread over the worker threads. The game used 1.8 GB of memory, flat from the first minute on.
+
 ## 4. MangoHud
 
 MangoHud's NVIDIA thread queries the driver several times per second, also with the GPU data hidden, and takes the same
@@ -93,7 +98,6 @@ a visible way, but frame times with and without it cannot be compared.
 ## 5. Open
 
 - Years 5-7: run and measure.
-- A first run with empty caches with the three fixes together.
 - Memory used by the prepared pipelines.
 - Aiming with the keyboard: not investigated yet.
 
