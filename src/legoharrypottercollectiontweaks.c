@@ -11,6 +11,12 @@
  * until the pipeline is ready. Left for later: pipelines with depth test (objects) and those that blend over the picture
  * (effects, texts). The rest are opaque full-screen passes, whose absence would show as a black frame.
  *
+ * PreparePipelines = on gets ahead of the game. It loads the shaders of an area well before drawing with them (26 s in
+ * the median, measured in the first level), always as a vertex + pixel pair, and it uses very few combinations of states:
+ * the two most common ones are learnt while playing, and every pair is compiled with them when nothing else is waiting.
+ * The guess does not need to be exact: with the same shaders already compiled, another variant takes 1 ms (layout) or
+ * about half the time (blend, depth) instead of 24 ms.
+ *
  * Nothing in .text changes: only slots of two virtual tables, found by their RTTI names and checked.
  */
 #define COBJMACROS
@@ -18,6 +24,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,9 +34,11 @@
 #define NAME "LegoHarryPotterCollectionTweaks"
 #define FIELD(p, off, type) (*(type volatile *)((char *)(p) + (off)))
 
+static unsigned char *g_base;                     /* the exe in memory */
+static size_t g_size;
 static FILE *g_log;
 static CRITICAL_SECTION g_log_cs;
-static int g_async, g_log_pipelines, g_wait_ms;
+static int g_async, g_log_pipelines, g_wait_ms, g_prepare;
 static LARGE_INTEGER g_freq, g_start;
 static volatile LONG g_skipped, g_pending, g_late;
 
@@ -56,6 +65,9 @@ static void Log(const char *fmt, ...)
 
 static volatile LONG g_frames;
 
+static volatile LONG g_prepared;
+static int PairCount(void), StateCount(void);
+
 static DWORD WINAPI LogThread(void *arg)
 {
     LONG last = 0, frames = 0;
@@ -69,7 +81,8 @@ static DWORD WINAPI LogThread(void *arg)
         last = s;
         if (g_log_pipelines && Ms() - t0 >= 5000.0) {
             LONG f = g_frames;
-            Log("%10.1f fps %.1f, late pipelines %ld", Ms(), (f - frames) * 1000.0 / (Ms() - t0), g_late);
+            Log("%10.1f fps %.1f, late pipelines %ld, prepared %ld of %d pairs, states %d", Ms(),
+                (f - frames) * 1000.0 / (Ms() - t0), g_late, g_prepared, PairCount(), StateCount());
             frames = f;
             t0 = Ms();
         }
@@ -162,6 +175,248 @@ static Job *MakeJob(char *obj, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d)
     return j;
 }
 
+/* ---- getting ahead: pairs of shaders the game has loaded, states it uses ---- */
+
+typedef struct {
+    D3D12_BLEND_DESC blend;
+    D3D12_RASTERIZER_DESC raster;
+    D3D12_DEPTH_STENCIL_DESC depth;
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE topology;
+    D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip;
+    DXGI_FORMAT formats[8], dsv;
+    DXGI_SAMPLE_DESC sample;
+    UINT mask, targets;
+} State;
+
+typedef struct {
+    unsigned long long vsid, psid;
+    void *vs, *ps;                                /* copies, kept */
+    size_t vslen, pslen;
+    uint64_t done;                                /* one bit per state */
+} Pair;
+
+typedef struct { unsigned long long id; void *code; size_t len; } LastVs;
+
+static Pair g_pairs[4096];
+static int g_npairs;
+static State g_states[64];
+static int g_uses[64], g_nstates, g_top[2] = {-1, -1};
+static int g_warm_left, g_warm_active, g_warm_max;    /* g_warm_left: there may be something to prepare */
+static ID3D12Device *g_device;
+static DWORD g_tls_vs;
+
+static int PairCount(void)
+{
+    return g_npairs;
+}
+
+static int StateCount(void)
+{
+    return g_nstates;
+}
+
+/* DXBC container: "DXBC", 16-byte digest */
+static unsigned long long Digest(const void *p, size_t n)
+{
+    unsigned long long d = 0;
+    if (p && n > 32 && !memcmp(p, "DXBC", 4))
+        memcpy(&d, (const char *)p + 4, 8);
+    return d;
+}
+
+/* an input layout that fits the vertex shader, from its input signature (ISG1). The game's real one depends on the mesh */
+static int GuessLayout(const unsigned char *c, size_t len, D3D12_INPUT_ELEMENT_DESC *out, int max)
+{
+    static const DXGI_FORMAT f[3][4] = {
+        {DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32_UINT, DXGI_FORMAT_R32G32B32A32_UINT},
+        {DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32G32_SINT, DXGI_FORMAT_R32G32B32_SINT, DXGI_FORMAT_R32G32B32A32_SINT},
+        {DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT}};
+    const uint32_t *h = (const uint32_t *)c;
+    uint32_t parts = h[7];
+
+    for (uint32_t i = 0; i < parts && 32 + 4 * (size_t)i + 4 <= len; i++) {
+        uint32_t off = h[8 + i], size, count, first;
+        const unsigned char *d;
+        int n = 0;
+        if ((size_t)off + 16 > len || memcmp(c + off, "ISG1", 4))
+            continue;
+        memcpy(&size, c + off + 4, 4);
+        d = c + off + 8;
+        if ((size_t)off + 8 + size > len)
+            return -1;
+        memcpy(&count, d, 4);
+        memcpy(&first, d + 4, 4);
+        if (count > 32 || (size_t)first + 32 * (size_t)count > size)
+            return -1;
+        for (uint32_t k = 0; k < count; k++) {
+            uint32_t e[6];
+            int comps = 0;
+            memcpy(e, d + first + 32 * k, sizeof e);
+            if (e[3])                             /* system value (vertex id...): not in the layout */
+                continue;
+            if (n >= max || e[1] >= size || e[4] < 1 || e[4] > 3)
+                return -1;
+            while (comps < 4 && (d[first + 32 * k + 24] >> comps & 1))
+                comps++;
+            if (!comps)
+                return -1;
+            memset(&out[n], 0, sizeof out[n]);
+            out[n].SemanticName = (const char *)d + e[1];
+            out[n].SemanticIndex = e[2];
+            out[n].Format = f[e[4] - 1][comps - 1];
+            out[n].AlignedByteOffset = D3D12_APPEND_ALIGNED_ELEMENT;
+            n++;
+        }
+        return n;
+    }
+    return -1;
+}
+
+/* g_lock held: the next pair to prepare, the last loaded ones first */
+static int NextWarm(Pair *pair, State *state)
+{
+    if (!g_warm_left || !g_device || g_warm_active >= g_warm_max)
+        return 0;
+    for (int k = 0; k < 2; k++) {
+        if (g_top[k] < 0)
+            continue;
+        for (int i = g_npairs - 1; i >= 0; i--)
+            if (!(g_pairs[i].done >> g_top[k] & 1)) {
+                g_pairs[i].done |= 1ull << g_top[k];
+                *pair = g_pairs[i];
+                *state = g_states[g_top[k]];
+                g_warm_active++;
+                return 1;
+            }
+    }
+    g_warm_left = 0;
+    return 0;
+}
+
+static void Warm(const Pair *p, const State *s)
+{
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d;
+    D3D12_INPUT_ELEMENT_DESC e[32];
+    ID3D12PipelineState *pso = NULL;
+    ID3D12RootSignature *root = NULL;
+    double t = Ms();
+    int n = GuessLayout(p->vs, p->vslen, e, 32);
+    HRESULT hr = E_FAIL;
+
+    if (n >= 0 && SUCCEEDED(ID3D12Device_CreateRootSignature(g_device, 0, p->vs, p->vslen, &IID_ID3D12RootSignature,
+                                                             (void **)&root))) {
+        memset(&d, 0, sizeof d);
+        d.pRootSignature = root;
+        d.VS.pShaderBytecode = p->vs;
+        d.VS.BytecodeLength = p->vslen;
+        d.PS.pShaderBytecode = p->ps;
+        d.PS.BytecodeLength = p->pslen;
+        d.BlendState = s->blend;
+        d.SampleMask = s->mask;
+        d.RasterizerState = s->raster;
+        d.DepthStencilState = s->depth;
+        d.InputLayout.pInputElementDescs = n ? e : NULL;
+        d.InputLayout.NumElements = (UINT)n;
+        d.IBStripCutValue = s->strip;
+        d.PrimitiveTopologyType = s->topology;
+        d.NumRenderTargets = s->targets;
+        memcpy(d.RTVFormats, s->formats, sizeof d.RTVFormats);
+        d.DSVFormat = s->dsv;
+        d.SampleDesc = s->sample;
+        hr = ID3D12Device_CreateGraphicsPipelineState(g_device, &d, &IID_ID3D12PipelineState, (void **)&pso);
+        ID3D12RootSignature_Release(root);
+    }
+    /* the pipeline is kept: the driver shares its compiled shaders with the real ones */
+    if (SUCCEEDED(hr))
+        InterlockedIncrement(&g_prepared);
+    if (g_log_pipelines)
+        Log("%10.1f prepared   %7.2f ms, vs %016llx ps %016llx, inputs %d%s", t, Ms() - t, p->vsid, p->psid, n,
+            FAILED(hr) ? " FAILED" : "");
+}
+
+static void PairLoaded(unsigned long long vsid, void *vs, size_t vslen, const void *ps, size_t pslen)
+{
+    unsigned long long psid = Digest(ps, pslen);
+    int known = !psid;
+
+    AcquireSRWLockExclusive(&g_lock);
+    for (int i = 0; i < g_npairs && !known; i++)
+        known = g_pairs[i].vsid == vsid && g_pairs[i].psid == psid;
+    if (!known && g_npairs < (int)(sizeof g_pairs / sizeof *g_pairs)) {
+        Pair *p = &g_pairs[g_npairs];
+        p->ps = Dup(ps, pslen);
+        if (p->ps) {
+            p->vsid = vsid;
+            p->psid = psid;
+            p->vs = vs;
+            p->vslen = vslen;
+            p->pslen = pslen;
+            g_npairs++;
+            g_warm_left = 1;
+            vs = NULL;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    if (vs)
+        free(vs);
+    else
+        WakeAllConditionVariable(&g_work);
+}
+
+/* the game creates a pipeline: learn its states */
+static void Learn(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d)
+{
+    unsigned long long vsid = Digest(d->VS.pShaderBytecode, d->VS.BytecodeLength);
+    unsigned long long psid = Digest(d->PS.pShaderBytecode, d->PS.BytecodeLength);
+    int i, top[2] = {-1, -1};
+    State s;
+
+    memset(&s, 0, sizeof s);
+    s.blend = d->BlendState;
+    s.raster = d->RasterizerState;
+    s.depth = d->DepthStencilState;
+    s.topology = d->PrimitiveTopologyType;
+    s.strip = d->IBStripCutValue;
+    memcpy(s.formats, d->RTVFormats, sizeof s.formats);
+    s.dsv = d->DSVFormat;
+    s.sample = d->SampleDesc;
+    s.mask = d->SampleMask;
+    s.targets = d->NumRenderTargets;
+    AcquireSRWLockExclusive(&g_lock);
+    if (!g_device)
+        ID3D12RootSignature_GetDevice(d->pRootSignature, &IID_ID3D12Device, (void **)&g_device);
+    for (i = 0; i < g_nstates && memcmp(&g_states[i], &s, sizeof s); i++)
+        ;
+    if (i < (int)(sizeof g_states / sizeof *g_states)) {
+        if (i == g_nstates)
+            g_states[g_nstates++] = s;
+        g_uses[i]++;
+        for (int k = 0; k < g_npairs; k++)
+            if (g_pairs[k].vsid == vsid && g_pairs[k].psid == psid) {
+                g_pairs[k].done |= 1ull << i;
+                break;
+            }
+        for (int k = 0; k < g_nstates; k++) {
+            if (g_uses[k] < 3)
+                continue;
+            if (top[0] < 0 || g_uses[k] > g_uses[top[0]]) {
+                top[1] = top[0];
+                top[0] = k;
+            } else if (top[1] < 0 || g_uses[k] > g_uses[top[1]])
+                top[1] = k;
+        }
+        if (top[0] != g_top[0] || top[1] != g_top[1]) {
+            g_top[0] = top[0];
+            g_top[1] = top[1];
+            g_warm_left = 1;
+        }
+    }
+    i = g_warm_left;
+    ReleaseSRWLockExclusive(&g_lock);
+    if (i)
+        WakeAllConditionVariable(&g_work);
+}
+
 static DWORD WINAPI Worker(void *arg)
 {
     (void)arg;
@@ -172,8 +427,18 @@ static DWORD WINAPI Worker(void *arg)
         Job *j;
 
         AcquireSRWLockExclusive(&g_lock);
-        while (!g_head)
+        while (!g_head) {
+            Pair pair;
+            State state;
+            if (NextWarm(&pair, &state)) {
+                ReleaseSRWLockExclusive(&g_lock);
+                Warm(&pair, &state);
+                AcquireSRWLockExclusive(&g_lock);
+                g_warm_active--;
+                continue;
+            }
             SleepConditionVariableSRW(&g_work, &g_lock, INFINITE, 0);
+        }
         j = g_head;
         g_head = j->next;
         if (!g_head)
@@ -224,6 +489,80 @@ static int Blends(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d)
     return 0;
 }
 
+/* [Debug] LogShaders: when each shader is loaded and with which states it is used, to know if pipelines can be guessed */
+static int g_log_shaders;
+
+static uint32_t Fnv(uint32_t h, const void *p, size_t n)
+{
+    const unsigned char *b = p;
+    while (n--)
+        h = (h ^ *b++) * 0x01000193u;
+    return h;
+}
+
+static void LogUse(double t, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d)
+{
+    uint32_t il = 0x811c9dc5u, fm = 0x811c9dc5u, bl, ra, de;
+    for (UINT i = 0; i < d->InputLayout.NumElements; i++) {
+        const D3D12_INPUT_ELEMENT_DESC *e = &d->InputLayout.pInputElementDescs[i];
+        il = Fnv(il, e->SemanticName, strlen(e->SemanticName));
+        il = Fnv(il, &e->SemanticIndex, sizeof *e - offsetof(D3D12_INPUT_ELEMENT_DESC, SemanticIndex));
+    }
+    bl = Fnv(Fnv(0x811c9dc5u, &d->BlendState, sizeof d->BlendState), &d->SampleMask, sizeof d->SampleMask);
+    ra = Fnv(0x811c9dc5u, &d->RasterizerState, sizeof d->RasterizerState);
+    de = Fnv(0x811c9dc5u, &d->DepthStencilState, sizeof d->DepthStencilState);
+    fm = Fnv(Fnv(fm, &d->NumRenderTargets, sizeof d->NumRenderTargets), d->RTVFormats, sizeof d->RTVFormats);
+    fm = Fnv(Fnv(fm, &d->DSVFormat, sizeof d->DSVFormat), &d->SampleDesc, sizeof d->SampleDesc);
+    fm = Fnv(fm, &d->IBStripCutValue, sizeof d->IBStripCutValue);
+    Log("%10.1f use vs %016llx ps %016llx layout %08x blend %08x raster %08x depth %08x formats %08x topology %d "
+        "(targets %u, depth %d, blended %d, inputs %u)", t, Digest(d->VS.pShaderBytecode, d->VS.BytecodeLength),
+        Digest(d->PS.pShaderBytecode, d->PS.BytecodeLength), il, bl, ra, de, fm, (int)d->PrimitiveTopologyType,
+        d->NumRenderTargets, (int)d->DepthStencilState.DepthEnable, Blends(d), d->InputLayout.NumElements);
+}
+
+typedef uint64_t (*LoadedFn)(void *, uint64_t, uint64_t, uint64_t);
+static LoadedFn g_loaded[2];
+
+static void ShaderLoaded(int pixel, char *shader)
+{
+    const char *kind = pixel ? "ps" : "vs";
+    const void *p = FIELD(shader, 0xc8, void *);
+    int n = FIELD(shader, 0xd0, int);
+
+    if (g_prepare && p && n > 32) {
+        LastVs *v = TlsGetValue(g_tls_vs);
+        if (!v) {
+            v = calloc(1, sizeof *v);
+            TlsSetValue(g_tls_vs, v);
+        }
+        if (v && pixel && v->code) {
+            PairLoaded(v->id, v->code, v->len, p, (size_t)n);
+            v->code = NULL;
+        } else if (v && !pixel) {
+            free(v->code);
+            v->id = Digest(p, (size_t)n);
+            v->len = (size_t)n;
+            v->code = v->id ? Dup(p, v->len) : NULL;
+        }
+    }
+    if (!g_log_shaders)
+        return;
+    Log("%10.1f load %s %016llx %d bytes, thread %lu", Ms(), kind, Digest(p, n > 0 ? (size_t)n : 0), n,
+        GetCurrentThreadId());
+}
+
+static uint64_t HookLoadedVs(void *o, uint64_t a, uint64_t b, uint64_t c)
+{
+    ShaderLoaded(0, o);
+    return g_loaded[0](o, a, b, c);
+}
+
+static uint64_t HookLoadedPs(void *o, uint64_t a, uint64_t b, uint64_t c)
+{
+    ShaderLoaded(1, o);
+    return g_loaded[1](o, a, b, c);
+}
+
 static unsigned char HookCreate(char *obj)
 {
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d = FIELD(obj, 0x30, D3D12_GRAPHICS_PIPELINE_STATE_DESC *);
@@ -232,12 +571,16 @@ static unsigned char HookCreate(char *obj)
     double t = Ms();
     Job *j = NULL;
 
+    if (g_log_shaders && d)
+        LogUse(t, d);
     if (g_async) {
         ReleaseDone();
         if (d && (d->DepthStencilState.DepthEnable || Blends(d)) && d->pRootSignature && !d->StreamOutput.NumEntries &&
             !d->StreamOutput.NumStrides && !d->CachedPSO.CachedBlobSizeInBytes && !d->GS.BytecodeLength &&
             !d->HS.BytecodeLength && !d->DS.BytecodeLength)
             j = MakeJob(obj, d);
+        if (j && g_prepare && d->DepthStencilState.DepthEnable)
+            Learn(d);
     }
     if (!j) {
         unsigned char r = g_create(obj);
@@ -303,12 +646,88 @@ DRAW(3)
 /* the context's end of frame (submits the command list): only used to measure */
 typedef uint64_t (*EndFn)(void *, uint64_t, uint64_t, uint64_t);
 static EndFn g_end;
+static volatile LONG64 g_frame_start;             /* QueryPerformanceCounter at the last end of frame */
+static volatile DWORD g_game_thread;
+static int g_sample;
+
+/* [Debug] SampleSlowFrames: while a frame takes longer than 10 ms, look every 1-2 ms at what its thread is doing */
+static DWORD WINAPI SampleThread(void *arg)
+{
+    static DWORD64 stack[8][768];
+    static DWORD64 rip[8];
+    static SIZE_T got[8];
+    HANDLE h = NULL;
+    DWORD tid = 0;
+    (void)arg;
+    for (;;) {
+        LONG64 start = g_frame_start;
+        int n = 0;
+        Sleep(1);
+        if (!start)
+            continue;
+        if (tid != g_game_thread) {
+            if (h)
+                CloseHandle(h);
+            tid = g_game_thread;
+            h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+        }
+        while (h && n < 8 && g_frame_start == start) {
+            LARGE_INTEGER now;
+            CONTEXT c;
+            double age;
+            QueryPerformanceCounter(&now);
+            age = (double)(now.QuadPart - start) * 1000.0 / (double)g_freq.QuadPart;
+            if (age > 500.0)
+                break;
+            if (age > 10.0 && SuspendThread(h) != (DWORD)-1) {
+                /* nothing here may take a lock the stopped thread could hold */
+                c.ContextFlags = CONTEXT_CONTROL;
+                got[n] = 0;
+                if (GetThreadContext(h, &c)) {
+                    rip[n] = c.Rip;
+                    ReadProcessMemory(GetCurrentProcess(), (void *)c.Rsp, stack[n], sizeof stack[n], &got[n]);
+                }
+                ResumeThread(h);
+                n += got[n] != 0;
+            }
+            Sleep(1);
+        }
+        for (int i = 0; i < n; i++) {
+            char line[700], mod[MAX_PATH];
+            HMODULE m = NULL, last = NULL;
+            int len = 0, k = 0;
+            for (SIZE_T j = 0; j <= got[i] / 8 && k < 22 && len < 600; j++) {
+                DWORD64 a = j ? stack[i][j - 1] : rip[i];
+                const char *b;
+                if (a < 0x10000 || !GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)a, &m))
+                    continue;
+                if ((unsigned char *)m != g_base && m == last)
+                    continue;                     /* one entry per run of the same DLL; every address of the exe */
+                last = m;
+                if (!GetModuleFileNameA(m, mod, sizeof mod))
+                    continue;
+                b = strrchr(mod, '\\');
+                len += snprintf(line + len, sizeof line - (size_t)len, " %.14s+%llX", b ? b + 1 : mod,
+                                (unsigned long long)(a - (DWORD64)m));
+                k++;
+            }
+            Log("%10.1f sample %d/%d%s", (double)(start - g_start.QuadPart) * 1000.0 / (double)g_freq.QuadPart, i + 1, n,
+                len ? line : " ?");
+        }
+    }
+    return 0;
+}
 
 static uint64_t HookEnd(void *c, uint64_t a, uint64_t b, uint64_t d)
 {
     static double last;
     uint64_t r = g_end(c, a, b, d);
     double t = Ms();
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    g_game_thread = GetCurrentThreadId();
+    InterlockedExchange64(&g_frame_start, now.QuadPart);
     if (last > 0.0 && t - last > 12.0)
         Log("%10.1f frame      %7.2f ms", t, t - last);
     last = t;
@@ -317,9 +736,6 @@ static uint64_t HookEnd(void *c, uint64_t a, uint64_t b, uint64_t d)
 }
 
 /* ---- finding the virtual tables ---- */
-
-static unsigned char *g_base;
-static size_t g_size;
 
 static int Section(const char *name, unsigned char **lo, unsigned char **hi)
 {
@@ -423,6 +839,7 @@ static void Install(void)
         GetSystemInfo(&si);
         n = (int)si.dwNumberOfProcessors / 4;
         n = n < 1 ? 1 : n > 4 ? 4 : n;
+        g_warm_max = n > 1 ? n - 1 : 1;           /* one is always free for what the game is waiting for */
         for (int i = 0; i < n; i++) {
             HANDLE h = CreateThread(NULL, 0, Worker, NULL, 0, NULL);
             SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
@@ -433,8 +850,24 @@ static void Install(void)
     if (g_log_pipelines) {
         g_end = (EndFn)ctx[0x18 / 8];
         SetSlot(&ctx[0x18 / 8], (void *)HookEnd);
+        if (g_sample)
+            CloseHandle(CreateThread(NULL, 0, SampleThread, NULL, 0, NULL));
     }
     SetSlot(&pso[9], (void *)HookCreate);
+    if (g_log_shaders || g_prepare) {
+        /* mov rax,[rcx+C8] */
+        static const unsigned char s_code[] = {0x48, 0x8b, 0x81, 0xc8, 0x00, 0x00, 0x00};
+        void **vs = FindVtable(".?AVD3D12VertexShader_c@d11@@"), **ps = FindVtable(".?AVD3D12PixelShader_c@d11@@");
+        if (vs && ps && Has(vs[0x50 / 8], 0x10, s_code, sizeof s_code) && Has(ps[0x50 / 8], 0x10, s_code, sizeof s_code)) {
+            g_tls_vs = TlsAlloc();
+            g_loaded[0] = (LoadedFn)vs[0x50 / 8];
+            g_loaded[1] = (LoadedFn)ps[0x50 / 8];
+            SetSlot(&vs[0x50 / 8], (void *)HookLoadedVs);
+            SetSlot(&ps[0x50 / 8], (void *)HookLoadedPs);
+            Log("Pipelines: %s", g_prepare ? "also prepared when the shaders are loaded" : "shader loads logged");
+        } else
+            Log("Pipelines: NOT prepared in advance (shader classes not found)");
+    }
     Log("Pipelines: %s", g_async ? "created in the background" : "as the original game, only measured");
 }
 
@@ -464,8 +897,11 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
     snprintf(logp, sizeof logp, "%s\\" NAME ".log", path);
     g_log = fopen(logp, "w");
     g_async = IniOn(ini, NAME, "AsyncPipelines", "on");
+    g_prepare = g_async && IniOn(ini, NAME, "PreparePipelines", "on");
     g_wait_ms = (int)GetPrivateProfileIntA(NAME, "WaitMs", 1, ini);
     g_log_pipelines = IniOn(ini, "Debug", "LogPipelines", "off");
+    g_log_shaders = IniOn(ini, "Debug", "LogShaders", "off");
+    g_sample = IniOn(ini, "Debug", "SampleSlowFrames", "off");
     Log(NAME " " VERSION);
     Install();
     if (g_log) {
