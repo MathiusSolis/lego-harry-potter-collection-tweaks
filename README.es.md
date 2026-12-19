@@ -10,7 +10,8 @@
 [English](README.md) · **Español**
 
 **lego-harry-potter-collection-tweaks** es un mod para **LEGO Harry Potter Collection** (PC, la versión con DirectX 12). Quita los
-**tirones** que el juego tiene la primera vez que pasas por cada lugar y mientras carga zonas nuevas.
+**tirones** que el juego tiene la primera vez que pasas por cada lugar y mientras carga zonas nuevas, y permite jugar
+a más de 60 FPS.
 
 > **Por ahora solo está probado en Years 1-4.** La colección incluye dos juegos y la idea es cubrir los dos, pero
 > **Years 5-7 todavía no se ha probado**. Es lo siguiente.
@@ -20,7 +21,17 @@ Para el juego original de 2011 hay un mod aparte:
 
 ## Qué corrige
 
-### Tirones la primera vez que pasas por un lugar
+### Tirones (stuttering)
+
+> [!NOTE]
+> **Los tirones no tienen que ver con la tasa de FPS en sí**, sino con cómo trabaja el juego por dentro: prepara los
+> shaders justo cuando va a dibujar, y pide memoria al driver mientras dibuja. Eso es lo que corrige el mod. Juegues a
+> 60, a 200 o a 400 FPS, ocurren igual; solo que mientras más alta es la tasa, más se notan.
+>
+> Probado entre 60 y 144 FPS. A tasas mayores debería funcionar igual, siempre que el juego las soporte: no conocemos
+> un límite documentado, y si alguna tasa muy alta da problemas, dependerá del juego y no de esta corrección.
+
+#### Tirones la primera vez que pasas por un lugar
 
 La primera vez que el juego dibuja algo, la tarjeta de video necesita sus shaders compilados para esa forma exacta de
 dibujarlo. El juego los pide justo cuando va a dibujar, así que **la imagen se detiene hasta que están listos**, unos
@@ -37,7 +48,7 @@ El mod hace dos cosas:
 
 No necesita que nadie haya jugado antes ni descarga nada.
 
-### Tirones mientras el juego carga una zona
+#### Tirones mientras el juego carga una zona
 
 Por cada textura que carga, el juego le pide al driver un bloque de memoria, lo usa una vez y lo devuelve. Con los
 bloques grandes el driver demora entre 10 y 20 ms, y el dibujo tiene que esperar. Esto pasa **todas las veces** que
@@ -45,10 +56,9 @@ cruzas el lugar, no solo la primera.
 
 El mod guarda esos bloques y los vuelve a usar.
 
-### Resultados
+#### Resultados
 
-Las correcciones no dependen de la tasa de FPS: deberían funcionar igual a cualquiera que el juego soporte. Estas
-mediciones se hicieron jugando a 120 FPS en Linux (Proton, NVIDIA RTX 4050 Laptop), en el primer nivel de Years 1-4:
+Medido a 120 FPS en Linux (Proton, NVIDIA RTX 4050 Laptop), en el primer nivel de Years 1-4:
 
 | Primera vez, sin shaders guardados | Juego original | Con el mod |
 |---|---|---|
@@ -62,6 +72,18 @@ mediciones se hicieron jugando a 120 FPS en Linux (Proton, NVIDIA RTX 4050 Lapto
 
 Todavía puede aparecer algún tirón pequeño, sobre todo al entrar a un nivel.
 
+### Límite de 60 FPS
+
+El juego viene limitado a 60 FPS. El mod quita ese límite en **Years 1-4**: por defecto usa la tasa de refresco de tu
+pantalla, y también puedes elegir un número (ver `FrameRate` en
+[Configuración](#configuración-legoharrypottercollectiontweaksini)).
+
+Funciona junto con la sincronización vertical del propio juego, que sigue la tasa real de la pantalla. Para que se vea
+parejo con ella activada, el límite y la pantalla tienen que coincidir: si quieres jugar a 100 FPS, pon también la
+pantalla a 100 Hz.
+
+Probado a 144 FPS, con y sin sincronización vertical.
+
 ## Consejo: tirones con MangoHud
 
 En Linux con una tarjeta NVIDIA, **el propio MangoHud puede causar tirones** en este juego: le pide datos al driver
@@ -74,6 +96,8 @@ varias veces por segundo y el dibujo tiene que esperar. En el equipo de prueba, 
 - Corrección para pantallas panorámicas (de 16:9 a 32:9): ajustar la imagen, el HUD y detalles como los studs, que se
   encogen al recogerlos.
 - Apuntar con el teclado, sin necesitar un mouse.
+- Las opciones de video en el menú de pausa, para no tener que salir a la pantalla de título cada vez que quieras
+  cambiar algo.
 - Un ajuste del **campo de visión (FOV)** de la cámara. En pantallas muy panorámicas el juego puede sentirse como
   con zoom; el ajuste de FOV aleja un poco la cámara para que veas más a tu alrededor.
 
@@ -117,6 +141,7 @@ Pasos:
    LegoHarryPotterCollectionTweaks 0.1
    Pipelines: also prepared when the shaders are loaded
    Pipelines: created in the background
+   Frame rate: up to 144.000 fps (found at exe+0x4FE887)
    Upload memory: reused
    ```
 
@@ -126,6 +151,7 @@ Para desinstalarlo, borra `LegoHarryPotterCollectionTweaks.asi`.
 
 ```ini
 [LegoHarryPotterCollectionTweaks]
+FrameRate = 0
 AsyncPipelines = on
 PreparePipelines = on
 WaitMs = 1
@@ -137,6 +163,7 @@ LogPipelines = off
 
 | Clave | Significado |
 |---|---|
+| `FrameRate` | Límite de FPS, solo en Years 1-4. `0` (por defecto): la tasa de refresco de tu pantalla. Mayor que 0: ese número, con decimales si quieres (`60`, `100`, `119.95`). Con `60`, como el juego original. |
 | `AsyncPipelines` | `on` (por defecto): los shaders se preparan en segundo plano y la imagen no se detiene. `off`: como el juego original. |
 | `PreparePipelines` | `on` (por defecto): además se preparan por adelantado, cuando el juego los carga. Necesita `AsyncPipelines`. |
 | `WaitMs` | Milisegundos que el juego espera por algo que está casi listo antes de dejarlo para un instante después. |
@@ -158,8 +185,8 @@ En otros sistemas sirve cualquier toolchain MinGW-w64 de 64 bits (`x86_64-w64-mi
 
 - Los `.asi` son DLL de Windows normales con otra extensión. El juego carga el cargador de ASI (`xinput1_4.dll`) como si
   fuera la biblioteca de los controles, y el cargador carga todos los `.asi` de la carpeta.
-- El mod no cambia el código del juego. Reemplaza algunas entradas de las tablas con las que el juego llama a sus propias
-  clases gráficas y a DirectX 12.
+- El mod reemplaza algunas entradas de las tablas con las que el juego llama a sus propias clases gráficas y a
+  DirectX 12. Del código del juego solo cambia una instrucción, la que lee el límite de 1/60 de segundo por fotograma.
 - El juego ya sabe darse cuenta de que un pipeline (los shaders más la forma de dibujar) no está listo; el mod aprovecha
   eso y se salta lo que todavía no se puede dibujar.
 

@@ -95,13 +95,27 @@ lock. Same place, saved shaders: 8.2 frames over 15 ms per minute with it, 1.1 w
 measured with MangoHud for "background only" and without it for "getting ahead"; it does not affect the creation times in
 a visible way, but frame times with and without it cannot be compared.
 
-## 5. Open
+## 5. Frame rate limit (Years 1-4)
+
+At start-up `0x1404FE5C0` loads the constant 1/60 (`0x1404FE883`, `movss xmm1, [0x14062FBE0]`) and stores it in the display
+object at `+0x40`: the shortest time a frame may last. The end of frame (`D3D12Display_c`, slot `0x18`, `0x1405CD960`) waits
+for it and then calls `Present` with the sync interval at `+0x18` (0 or 1, the vertical sync option).
+
+The two do not fight: with vertical sync on, the game compares the limit with the period of the screen (`+0xA4`, asked to
+the system with `QueryDisplayConfig`), and if they differ by 1 ms or less it skips its own wait and lets `Present` set the
+pace. So a limit of 110 on a 120 Hz screen is ignored with vertical sync on; 100 is not.
+
+**Fix:** the instruction reads the chosen value from memory allocated near the exe. Pattern
+`FF 50 28 F3 0F 10 0D <1/60> 48 8B CB E8`, one match; it does not exist in `harry2.exe`, which is left alone. Tested on a
+144.149 Hz screen with a limit of 144.000: 144 fps on average in both cases, vertical sync on and off.
+
+## 6. Open
 
 - Years 5-7: run and measure.
 - Memory used by the prepared pipelines.
 - Aiming with the keyboard: not investigated yet.
 
-## 6. Debug options and tools
+## 7. Debug options and tools
 
 In `[Debug]`: `LogPipelines`, `LogShaders` (every shader load and the states of every pipeline) and `SampleSlowFrames` (what
 the drawing thread is doing in frames over 10 ms, slow copies and memory requests; it adds some overhead).

@@ -10,7 +10,8 @@
 **English** · [Español](README.es.md)
 
 **lego-harry-potter-collection-tweaks** is a mod for **LEGO Harry Potter Collection** (PC, the DirectX 12 version). It removes the
-**hitches** the game has the first time you go through each place and while it loads new areas.
+**hitches** the game has the first time you go through each place and while it loads new areas, and lets you play above
+60 fps.
 
 > **Only tested with Years 1-4 for now.** The collection includes two games and the goal is to cover both, but
 > **Years 5-7 has not been tested yet**. It comes next.
@@ -20,7 +21,19 @@ For the original 2011 game there is a separate mod:
 
 ## What it fixes
 
-### Hitches the first time you go through a place
+### Stuttering
+
+> [!NOTE]
+> **The hitches have nothing to do with the frame rate itself**, but with how the game works inside: it prepares the
+> shaders right when it is about to draw, and asks the driver for memory while drawing. That is what the mod fixes.
+> Whether you play at 60, 200 or 400 fps, they happen just the same; only that the higher the rate, the more you
+> notice them.
+>
+> Tested between 60 and 144 fps. At higher rates it should work just the same, as long as the game supports them: we
+> know of no documented limit, and if some very high rate causes problems, that will depend on the game and not on
+> this fix.
+
+#### Hitches the first time you go through a place
 
 The first time the game draws something, the graphics card needs its shaders compiled for that exact way of drawing.
 The game asks for it right when it is about to draw, so **the picture stops until it is ready**, about 18 ms each time
@@ -37,7 +50,7 @@ The mod does two things:
 
 It does not need anyone to have played before, and it does not download anything.
 
-### Hitches while the game loads an area
+#### Hitches while the game loads an area
 
 For every texture it loads, the game asks the driver for a block of memory, uses it once and gives it back. With the big
 blocks the driver takes 10 to 20 ms, and drawing has to wait. This happens **every time** you go through the place, not
@@ -45,10 +58,9 @@ just the first one.
 
 The mod keeps those blocks and uses them again.
 
-### Results
+#### Results
 
-The fixes do not depend on the frame rate: they should work just the same at any rate the game supports. These
-measurements were taken playing at 120 fps on Linux (Proton, NVIDIA RTX 4050 Laptop), in the first level of Years 1-4:
+Measured at 120 fps on Linux (Proton, NVIDIA RTX 4050 Laptop), in the first level of Years 1-4:
 
 | First time, with no shaders saved | Original game | With the mod |
 |---|---|---|
@@ -62,6 +74,18 @@ measurements were taken playing at 120 fps on Linux (Proton, NVIDIA RTX 4050 Lap
 
 There can still be the odd small hitch, mostly when entering a level.
 
+### 60 fps limit
+
+The game comes limited to 60 fps. The mod removes that limit in **Years 1-4**: by default it uses the refresh rate of
+your screen, and you can also choose a number (see `FrameRate` in
+[Settings](#settings-legoharrypottercollectiontweaksini)).
+
+It works together with the game's own vertical sync, which follows the real rate of the screen. For an even picture
+with it turned on, the limit and the screen have to match: if you want to play at 100 fps, set the screen to 100 Hz
+too.
+
+Tested at 144 fps, with and without vertical sync.
+
 ## Tip: hitches with MangoHud
 
 On Linux with an NVIDIA card, **MangoHud itself can cause hitches** in this game: it asks the driver for data several
@@ -74,6 +98,8 @@ using it. If you see hitches that always repeat in the same place, try without i
 - A fix for wide screens (16:9 up to 32:9): fitting the picture, the HUD and details such as the studs, which shrink when
   you collect them.
 - Aiming with the keyboard, without needing a mouse.
+- The video options in the pause menu, so you do not have to go back to the title screen every time you want to change
+  something.
 - A **camera field-of-view (FOV)** setting. On very wide screens the game can feel zoomed in; the FOV setting
   pulls the camera back a little so you see more around you.
 
@@ -116,6 +142,7 @@ Steps:
    LegoHarryPotterCollectionTweaks 0.1
    Pipelines: also prepared when the shaders are loaded
    Pipelines: created in the background
+   Frame rate: up to 144.000 fps (found at exe+0x4FE887)
    Upload memory: reused
    ```
 
@@ -125,6 +152,7 @@ To uninstall, delete `LegoHarryPotterCollectionTweaks.asi`.
 
 ```ini
 [LegoHarryPotterCollectionTweaks]
+FrameRate = 0
 AsyncPipelines = on
 PreparePipelines = on
 WaitMs = 1
@@ -136,6 +164,7 @@ LogPipelines = off
 
 | Key | Meaning |
 |---|---|
+| `FrameRate` | Frame rate limit, only in Years 1-4. `0` (default): the refresh rate of your screen. More than 0: that number, with decimals if you like (`60`, `100`, `119.95`). With `60`, as the original game. |
 | `AsyncPipelines` | `on` (default): shaders are prepared in the background and the picture does not stop. `off`: as the original game. |
 | `PreparePipelines` | `on` (default): they are also prepared in advance, when the game loads them. Needs `AsyncPipelines`. |
 | `WaitMs` | Milliseconds the game waits for something that is almost ready before leaving it for a moment later. |
@@ -157,8 +186,8 @@ Any x86_64 MinGW-w64 toolchain (`x86_64-w64-mingw32-gcc`) works on other systems
 
 - `.asi` files are ordinary Windows DLLs with another extension. The game loads the ASI loader (`xinput1_4.dll`) as if
   it were the gamepad library, and the loader loads every `.asi` in the folder.
-- The mod does not change the game's code. It replaces some entries in the tables through which the game calls its own
-  graphics classes and DirectX 12.
+- The mod replaces some entries in the tables through which the game calls its own graphics classes and DirectX 12. In the
+  game's code it only changes one instruction, the one that reads the limit of 1/60 of a second per frame.
 - The game already knows how to notice that a pipeline (the shaders plus the way of drawing) is not ready; the mod takes
   advantage of that and skips what cannot be drawn yet.
 
