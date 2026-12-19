@@ -17,6 +17,9 @@
  * The guess does not need to be exact: with the same shaders already compiled, another variant takes 1 ms (layout) or
  * about half the time (blend, depth) instead of 24 ms.
  *
+ * The full-screen passes are in the exe, loaded at start-up, and share one recipe (no depth, no blending, the same
+ * layout); only the formats of the picture change, so they are prepared with the ones the game uses.
+ *
  * Nothing in .text changes: only slots of two virtual tables, found by their RTTI names and checked.
  */
 #define COBJMACROS
@@ -65,7 +68,7 @@ static void Log(const char *fmt, ...)
 
 static volatile LONG g_frames;
 
-static volatile LONG g_prepared;
+static volatile LONG g_prepared, g_created;
 static int PairCount(void), StateCount(void);
 
 static DWORD WINAPI LogThread(void *arg)
@@ -193,6 +196,7 @@ typedef struct {
     void *vs, *ps;                                /* copies, kept */
     size_t vslen, pslen;
     uint64_t done;                                /* one bit per state */
+    int screen;                                   /* loaded at start-up: full-screen passes; next recipe to prepare */
 } Pair;
 
 typedef struct { unsigned long long id; void *code; size_t len; } LastVs;
@@ -272,16 +276,76 @@ static int GuessLayout(const unsigned char *c, size_t len, D3D12_INPUT_ELEMENT_D
     return -1;
 }
 
+/* the states of the full-screen passes; formats: picture (HDR and final, with and without depth buffer) and the five
+ * targets of the first pass */
+#define SCREEN_STATES 5
+static void ScreenState(int k, State *s)
+{
+    static const DXGI_FORMAT five[5] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R8_UNORM};
+    static const D3D12_DEPTH_STENCILOP_DESC keep = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+                                                    D3D12_COMPARISON_FUNC_ALWAYS};
+    memset(s, 0, sizeof *s);
+    for (int i = 0; i < 8; i++) {
+        D3D12_RENDER_TARGET_BLEND_DESC *b = &s->blend.RenderTarget[i];
+        b->SrcBlend = b->SrcBlendAlpha = D3D12_BLEND_ONE;
+        b->DestBlend = b->DestBlendAlpha = D3D12_BLEND_ZERO;
+        b->BlendOp = b->BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        b->LogicOp = D3D12_LOGIC_OP_NOOP;
+        b->RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    }
+    s->raster.FillMode = D3D12_FILL_MODE_SOLID;
+    s->raster.CullMode = D3D12_CULL_MODE_NONE;
+    s->raster.DepthClipEnable = TRUE;
+    s->depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    s->depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    s->depth.StencilReadMask = s->depth.StencilWriteMask = 0xff;
+    s->depth.FrontFace = s->depth.BackFace = keep;
+    s->topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    s->mask = 0xffffffffu;
+    s->sample.Count = 1;
+    s->targets = k == 4 ? 5 : 1;
+    if (k == 4)
+        memcpy(s->formats, five, sizeof five);
+    else
+        s->formats[0] = k & 1 ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    s->dsv = k >= 2 ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_UNKNOWN;
+}
+
+/* number of outputs of a pixel shader, from its output signature (OSG1) */
+static int Outputs(const unsigned char *c, size_t len)
+{
+    uint32_t parts = ((const uint32_t *)c)[7], off, count;
+    for (uint32_t i = 0; i < parts && 36 + 4 * (size_t)i <= len; i++) {
+        memcpy(&off, c + 32 + 4 * i, 4);
+        if ((size_t)off + 12 <= len && !memcmp(c + off, "OSG1", 4)) {
+            memcpy(&count, c + off + 8, 4);
+            return (int)count;
+        }
+    }
+    return 0;
+}
+
 /* g_lock held: the next pair to prepare, the last loaded ones first */
 static int NextWarm(Pair *pair, State *state)
 {
     if (!g_warm_left || !g_device || g_warm_active >= g_warm_max)
         return 0;
+    for (int i = 0; i < g_npairs; i++)
+        while (g_pairs[i].screen && g_pairs[i].screen <= SCREEN_STATES) {
+            int k = g_pairs[i].screen++ - 1;
+            if (k == 4 && Outputs(g_pairs[i].ps, g_pairs[i].pslen) < 2)
+                continue;
+            *pair = g_pairs[i];
+            ScreenState(k, state);
+            g_warm_active++;
+            return 1;
+        }
     for (int k = 0; k < 2; k++) {
         if (g_top[k] < 0)
             continue;
         for (int i = g_npairs - 1; i >= 0; i--)
-            if (!(g_pairs[i].done >> g_top[k] & 1)) {
+            if (!g_pairs[i].screen && !(g_pairs[i].done >> g_top[k] & 1)) {
                 g_pairs[i].done |= 1ull << g_top[k];
                 *pair = g_pairs[i];
                 *state = g_states[g_top[k]];
@@ -334,8 +398,9 @@ static void Warm(const Pair *p, const State *s)
             FAILED(hr) ? " FAILED" : "");
 }
 
-static void PairLoaded(unsigned long long vsid, void *vs, size_t vslen, const void *ps, size_t pslen)
+static void PairLoaded(unsigned long long vsid, const void *vs, size_t vslen, const void *ps, size_t pslen)
 {
+    int added = 0;
     unsigned long long psid = Digest(ps, pslen);
     int known = !psid;
 
@@ -345,21 +410,19 @@ static void PairLoaded(unsigned long long vsid, void *vs, size_t vslen, const vo
     if (!known && g_npairs < (int)(sizeof g_pairs / sizeof *g_pairs)) {
         Pair *p = &g_pairs[g_npairs];
         p->ps = Dup(ps, pslen);
-        if (p->ps) {
+        p->vs = Dup(vs, vslen);
+        if (p->ps && p->vs) {
             p->vsid = vsid;
             p->psid = psid;
-            p->vs = vs;
+            p->screen = !g_created;
             p->vslen = vslen;
             p->pslen = pslen;
             g_npairs++;
-            g_warm_left = 1;
-            vs = NULL;
+            g_warm_left = added = 1;
         }
     }
     ReleaseSRWLockExclusive(&g_lock);
-    if (vs)
-        free(vs);
-    else
+    if (added)
         WakeAllConditionVariable(&g_work);
 }
 
@@ -535,10 +598,9 @@ static void ShaderLoaded(int pixel, char *shader)
             v = calloc(1, sizeof *v);
             TlsSetValue(g_tls_vs, v);
         }
-        if (v && pixel && v->code) {
+        if (v && pixel && v->code)
             PairLoaded(v->id, v->code, v->len, p, (size_t)n);
-            v->code = NULL;
-        } else if (v && !pixel) {
+        else if (v && !pixel) {
             free(v->code);
             v->id = Digest(p, (size_t)n);
             v->len = (size_t)n;
@@ -573,6 +635,14 @@ static unsigned char HookCreate(char *obj)
 
     if (g_log_shaders && d)
         LogUse(t, d);
+    if (!g_created && d && d->pRootSignature) {
+        AcquireSRWLockExclusive(&g_lock);
+        if (!g_device)
+            ID3D12RootSignature_GetDevice(d->pRootSignature, &IID_ID3D12Device, (void **)&g_device);
+        ReleaseSRWLockExclusive(&g_lock);
+        InterlockedExchange(&g_created, 1);
+        WakeAllConditionVariable(&g_work);
+    }
     if (g_async) {
         ReleaseDone();
         if (d && (d->DepthStencilState.DepthEnable || Blends(d)) && d->pRootSignature && !d->StreamOutput.NumEntries &&
