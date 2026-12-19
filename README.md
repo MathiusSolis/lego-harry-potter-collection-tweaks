@@ -33,6 +33,22 @@ For the original 2011 game there is a separate mod:
 > know of no documented limit, and if some very high rate causes problems, that will depend on the game and not on
 > this fix.
 
+> [!TIP]
+> **Leave the game's vertical sync off.** In this game it is poorly done: when you turn it on, the frame rate still
+> shows the same number, but the pace becomes uneven. Some frames last twice as long and the next one hardly anything,
+> and that looks like hitches. The mod does not fix it.
+>
+> The vertical sync that games come with is often not well done, and it is usually better to let something external
+> take care of it:
+>
+> - **Linux:** normally the desktop itself already syncs the picture, so turning the game's off is enough. That is how
+>   it was tested (Proton, Hyprland): smooth and without tearing.
+> - **Windows:** you can try the vertical sync in the control panel of your graphics card, or another external
+>   program. The mod has not been tested on Windows yet.
+>
+> This is a recommendation, not a rule: it depends on the computer, the screen and the frame rate, and it may work
+> fine for you or you may not notice it.
+
 #### Hitches the first time you go through a place
 
 The first time the game draws something, the graphics card needs its shaders compiled for that exact way of drawing.
@@ -80,12 +96,8 @@ The game comes limited to 60 fps. The mod removes that limit in **Years 1-4**: b
 your screen, and you can also choose a number (see `FrameRate` in
 [Settings](#settings-legoharrypottercollectiontweaksini)).
 
-The vertical sync of the game does not change this limit: it follows the real rate of the screen. If you use it, the
-limit and the screen have to match: to play at 100 fps, set the screen to 100 Hz too.
-
-**On Linux it is better to leave it off.** On the test computer (Proton, Hyprland), with it on the average held, but
-about 200 frames per minute lasted twice as long, and that looks like hitches. With it off the picture is smooth and
-without tearing, because the desktop already syncs it. It has not been tested on Windows.
+The game's vertical sync does not change this limit, but it is better to leave it off (see the notice in
+[Stuttering](#stuttering)).
 
 Tested at 120 and 144 fps.
 

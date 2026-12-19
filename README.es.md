@@ -31,6 +31,22 @@ Para el juego original de 2011 hay un mod aparte:
 > Probado entre 60 y 144 FPS. A tasas mayores debería funcionar igual, siempre que el juego las soporte: no conocemos
 > un límite documentado, y si alguna tasa muy alta da problemas, dependerá del juego y no de esta corrección.
 
+> [!TIP]
+> **Deja desactivada la sincronización vertical del juego.** En este juego está mal resuelta: al activarla, los FPS
+> siguen marcando lo mismo, pero el ritmo se vuelve disparejo. Unos fotogramas duran el doble y el siguiente casi
+> nada, y eso se ve como tirones. El mod no lo corrige.
+>
+> La sincronización que traen los juegos muchas veces no está bien resuelta, y suele ser mejor que se encargue algo
+> externo:
+>
+> - **Linux:** normalmente el propio escritorio ya sincroniza la imagen, así que basta con desactivar la del juego.
+>   Así se probó (Proton, Hyprland): fluido y sin cortes.
+> - **Windows:** puedes probar con la sincronización del panel de control de tu tarjeta de video o con otro programa
+>   externo. El mod todavía no se ha probado en Windows.
+>
+> Es una recomendación, no una regla: depende del equipo, de la pantalla y de la tasa de FPS, y puede que a ti te
+> funcione bien o que no lo notes.
+
 #### Tirones la primera vez que pasas por un lugar
 
 La primera vez que el juego dibuja algo, la tarjeta de video necesita sus shaders compilados para esa forma exacta de
@@ -78,12 +94,8 @@ El juego viene limitado a 60 FPS. El mod quita ese límite en **Years 1-4**: por
 pantalla, y también puedes elegir un número (ver `FrameRate` en
 [Configuración](#configuración-legoharrypottercollectiontweaksini)).
 
-La sincronización vertical del juego no cambia este límite: sigue la tasa real de la pantalla. Si la usas, el límite y
-la pantalla tienen que coincidir: para jugar a 100 FPS, pon también la pantalla a 100 Hz.
-
-**En Linux conviene dejarla desactivada.** En el equipo de prueba (Proton, Hyprland), con ella activada el promedio se
-mantenía, pero unos 200 fotogramas por minuto duraban el doble, y eso se ve como tirones. Desactivada se ve fluido y
-sin cortes en la imagen, porque el escritorio ya sincroniza. En Windows no se ha probado.
+La sincronización vertical del juego no cambia este límite, pero conviene dejarla desactivada (ver el aviso en
+[Tirones](#tirones-stuttering)).
 
 Probado a 120 y a 144 FPS.
 

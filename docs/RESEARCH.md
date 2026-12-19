@@ -109,9 +109,21 @@ pace. So a limit of 110 on a 120 Hz screen is ignored with vertical sync on; 100
 `FF 50 28 F3 0F 10 0D <1/60> 48 8B CB E8`, one match; it does not exist in `harry2.exe`, which is left alone. Tested on a
 144.149 Hz screen with a limit of 144.000: 144 fps on average in both cases, vertical sync on and off.
 
-The average hides a problem: with vertical sync on, about 200 frames per minute last two refreshes (16.7 ms at 120 Hz,
-13.9 at 144), and the player sees it. With it off, on the same 119.974 Hz screen, there were none over 12 ms in the last
-3 minutes of the session. Seen with Proton, XWayland and Hyprland (no tearing allowed, no direct scanout); cause not found.
+The average hides a problem with vertical sync on: frames of two refreshes (about 17 ms at 120 Hz) followed by very short
+ones (1.5 ms). Measured in the game on a 119.974 Hz screen, 12 s each, changing the display object in memory:
+
+| Vertical sync | Own wait | Frames over 12 ms per minute |
+|---|---|---|
+| Off | 120 | 0 and 0 |
+| On, as the game does it | skipped | 600 and 785 |
+| On | 120 | 500 |
+| On | 119.9 | 150 |
+| On | 119 | 0 |
+
+The limit (120.000, what the system reports) is slightly faster than the screen, so the queue of three images fills up and
+`Present` blocks unevenly. A plain Vulkan program with vertical sync on the same screen had 0 to 21 per minute, so it is not
+the desktop. With it off the compositor (Hyprland, no tearing allowed) still shows whole images. Not changed by the mod; not
+tested on Windows.
 
 ## 6. Open
 
